@@ -1,154 +1,228 @@
 """
-Food Quality Classifier - Main Application
-A simple and clean web application for classifying food quality
+Food Quality Classifier - Gradio Interface for Hugging Face Spaces
+AI-powered food quality assessment system
 """
 
-from flask import Flask, render_template, request, jsonify, send_from_directory
+import gradio as gr
 import os
-import json
+import numpy as np
+from PIL import Image
+import tempfile
 from datetime import datetime
 from food_classifier import FoodQualityClassifier
-from utils import allowed_file, save_uploaded_file, get_model_performance
-
-# Initialize Flask app
-app = Flask(__name__)
-app.config['UPLOAD_FOLDER'] = 'static/uploads'
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
-
-# Ensure upload directory exists
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+import json
 
 # Initialize the food classifier
+print("🚀 Initializing Food Quality Classifier...")
 classifier = FoodQualityClassifier()
 
-@app.route('/')
-def index():
-    """Main page with food quality classification interface"""
-    return render_template('index.html')
-
-@app.route('/classify', methods=['POST'])
-def classify_food():
-    """Handle food image classification"""
+def classify_food_quality(image, food_type):
+    """
+    Classify food quality from uploaded image
+    
+    Args:
+        image: PIL Image object
+        food_type: Selected food type
+    
+    Returns:
+        Tuple of (result_text, confidence_plot, detailed_info)
+    """
     try:
-        # Check if file was uploaded
-        if 'image' not in request.files:
-            return jsonify({'error': 'No image uploaded', 'status': 'failed'}), 400
+        if image is None:
+            return "❌ Please upload an image", None, "No image provided"
         
-        file = request.files['image']
-        if file.filename == '':
-            return jsonify({'error': 'No file selected', 'status': 'failed'}), 400
+        # Save uploaded image temporarily
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp_file:
+            image.save(tmp_file.name)
+            temp_path = tmp_file.name
         
-        # Check file type
-        if not allowed_file(file.filename):
-            return jsonify({'error': 'Invalid file type. Please upload JPG, PNG, or JPEG', 'status': 'failed'}), 400
+        # Classify the image
+        print(f"🔍 Classifying {food_type} image...")
+        result = classifier.classify_image(temp_path, food_type)
         
-        # Get food type from form
-        food_type = request.form.get('food_type', 'tomato')
+        # Clean up temporary file
+        os.unlink(temp_path)
         
-        # Check if requested model is available (either loaded or can be loaded)
-        if food_type not in classifier.model_paths:
-            return jsonify({
-                'error': f'Model for {food_type} not available',
-                'available_models': list(classifier.model_paths.keys()),
-                'status': 'failed'
-            }), 400
+        # Format results
+        quality = result['quality']
+        confidence = result['confidence']
+        probabilities = result['probabilities']
         
-        # Save uploaded file
-        try:
-            filename = save_uploaded_file(file, app.config['UPLOAD_FOLDER'])
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        except Exception as file_error:
-            return jsonify({
-                'error': 'Failed to save uploaded file',
-                'details': str(file_error),
-                'status': 'failed'
-            }), 500
+        # Create result text
+        result_text = f"""
+## 🍎 Food Quality Assessment
+
+**Food Type:** {food_type.title()}
+**Quality:** {quality}
+**Confidence:** {confidence:.1%}
+
+### Probability Breakdown:
+- 🔴 **Poor:** {probabilities['poor']:.1%}
+- 🟡 **Average:** {probabilities['average']:.1%}
+- 🟢 **Good:** {probabilities['good']:.1%}
+
+**Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+"""
         
-        # Classify the image with timeout protection
-        try:
-            result = classifier.classify_image(file_path, food_type)
-            
-            # Add metadata
-            result['timestamp'] = datetime.now().isoformat()
-            result['filename'] = filename
-            result['food_type'] = food_type
-            result['status'] = 'success'
-            
-            return jsonify(result), 200
-            
-        except Exception as classification_error:
-            return jsonify({
-                'error': 'Model classification failed',
-                'details': str(classification_error),
-                'food_type': food_type,
-                'models_loaded': len(classifier.models) if hasattr(classifier, 'models') else 0,
-                'status': 'failed'
-            }), 500
-    
+        # Create confidence plot data
+        plot_data = [
+            ["Poor", probabilities['poor']],
+            ["Average", probabilities['average']], 
+            ["Good", probabilities['good']]
+        ]
+        
+        # Detailed info as JSON
+        detailed_info = json.dumps(result, indent=2)
+        
+        # Add demo mode info if applicable
+        if result.get('demo_mode'):
+            result_text += "\n⚠️ **Note:** " + result.get('note', 'Demo mode active')
+        
+        return result_text, plot_data, detailed_info
+        
     except Exception as e:
-        # Catch-all error handler
-        return jsonify({
-            'error': 'Unexpected server error',
-            'details': str(e),
-            'models_loaded': len(classifier.models) if hasattr(classifier, 'models') else 0,
-            'available_models': len(classifier.model_paths) if hasattr(classifier, 'model_paths') else 0,
-            'status': 'failed'
-        }), 500
+        error_msg = f"❌ Classification failed: {str(e)}"
+        print(f"Error: {error_msg}")
+        return error_msg, None, str(e)
 
-@app.route('/models')
-def models_info():
-    """Get information about available models"""
-    models_info = classifier.get_models_info()
-    return jsonify(models_info)
+def get_model_info():
+    """Get information about loaded models"""
+    try:
+        models_info = classifier.get_models_info()
+        status = classifier.get_model_status()
+        
+        info_text = f"""
+## 🤖 Model Information
 
-@app.route('/performance')
-def performance():
-    """Get model performance metrics"""
-    performance_data = get_model_performance()
-    return jsonify(performance_data)
+**Available Models:** {len(models_info)}
+**Status:** {status['status']}
 
-@app.route('/static/uploads/<filename>')
-def uploaded_file(filename):
-    """Serve uploaded files"""
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+### Loaded Models:
+"""
+        for model_name, info in models_info.items():
+            status_emoji = "✅" if info['status'] == 'loaded' else "⏳"
+            info_text += f"- {status_emoji} **{model_name.title()}:** {info['status']}\n"
+        
+        return info_text
+    except Exception as e:
+        return f"❌ Error getting model info: {str(e)}"
 
-@app.route('/health')
-def health_check():
-    """Health check endpoint"""
-    return jsonify({
-        'status': 'healthy', 
-        'timestamp': datetime.now().isoformat(),
-        'models_loaded': len(classifier.models),
-        'available_models': list(classifier.model_paths.keys()),
-        'python_version': '3.13.4',
-        'tensorflow_version': '2.20.0',
-        'memory_optimization': 'lazy_loading_enabled'
-    })
-
-@app.route('/test')
-def test_endpoint():
-    """Simple test endpoint to verify JSON responses"""
-    return jsonify({
-        'status': 'ok',
-        'message': 'Test endpoint working',
-        'timestamp': datetime.now().isoformat(),
-        'models': {
-            'loaded': len(classifier.models),
-            'available': list(classifier.model_paths.keys())
+# Create Gradio interface
+def create_interface():
+    with gr.Blocks(
+        title="🍎 Food Quality Classifier",
+        theme=gr.themes.Soft(),
+        css="""
+        .gradio-container {
+            max-width: 1200px;
+            margin: auto;
         }
-    })
+        .header {
+            text-align: center;
+            padding: 20px;
+            background: linear-gradient(90deg, #ff6b6b, #4ecdc4);
+            color: white;
+            border-radius: 10px;
+            margin-bottom: 20px;
+        }
+        """
+    ) as demo:
+        
+        # Header
+        gr.Markdown("""
+        <div class="header">
+            <h1>🍎 AI Food Quality Classifier</h1>
+            <p>Upload an image of fruits or vegetables to assess their quality using AI</p>
+        </div>
+        """)
+        
+        with gr.Row():
+            with gr.Column(scale=1):
+                # Input section
+                gr.Markdown("## 📤 Upload & Settings")
+                
+                image_input = gr.Image(
+                    type="pil",
+                    label="Upload Food Image",
+                    height=300
+                )
+                
+                food_type = gr.Dropdown(
+                    choices=["tomato", "apple", "mango", "potato"],
+                    value="tomato",
+                    label="Select Food Type",
+                    info="Choose the type of food in your image"
+                )
+                
+                classify_btn = gr.Button(
+                    "🔍 Classify Quality",
+                    variant="primary",
+                    size="lg"
+                )
+                
+                # Model info
+                gr.Markdown("## 🤖 Model Status")
+                model_info = gr.Markdown(get_model_info())
+                
+            with gr.Column(scale=2):
+                # Results section
+                gr.Markdown("## 📊 Results")
+                
+                result_text = gr.Markdown("Upload an image and click 'Classify Quality' to see results")
+                
+                with gr.Row():
+                    confidence_plot = gr.BarPlot(
+                        x="Category",
+                        y="Probability",
+                        title="Quality Confidence Scores",
+                        height=300,
+                        width=400
+                    )
+                
+                # Detailed results (collapsible)
+                with gr.Accordion("📋 Detailed Results", open=False):
+                    detailed_info = gr.Code(
+                        language="json",
+                        label="Raw Classification Data"
+                    )
+        
+        # Examples section
+        gr.Markdown("## 📚 Examples")
+        gr.Markdown("""
+        **How to use:**
+        1. Select the food type from the dropdown
+        2. Upload a clear image of the food item
+        3. Click 'Classify Quality' to get AI assessment
+        
+        **Supported foods:** Tomatoes, Apples, Mangoes, Potatoes
+        
+        **Quality categories:**
+        - 🟢 **Good:** Fresh, high quality
+        - 🟡 **Average:** Acceptable quality
+        - 🔴 **Poor:** Low quality, may be spoiled
+        """)
+        
+        # Event handlers
+        classify_btn.click(
+            fn=classify_food_quality,
+            inputs=[image_input, food_type],
+            outputs=[result_text, confidence_plot, detailed_info]
+        )
+        
+        # Refresh model info periodically
+        demo.load(fn=get_model_info, outputs=model_info)
+    
+    return demo
 
-if __name__ == '__main__':
-    print("🚀 Starting Food Quality Classifier...")
-    print("📱 Web interface available at: http://localhost:5000")
-    print("🔍 API endpoints:")
-    print("   - GET  / - Main interface")
-    print("   - POST /classify - Classify food image")
-    print("   - GET  /models - Model information")
-    print("   - GET  /performance - Performance metrics")
-    print("   - GET  /health - Health check")
+# Create and launch the interface
+if __name__ == "__main__":
+    print("🚀 Starting Food Quality Classifier Gradio App...")
+    demo = create_interface()
     
-    # Get port from environment variable (for deployment)
-    port = int(os.environ.get('PORT', 5000))
-    
-    app.run(debug=False, host='0.0.0.0', port=port)
+    # Launch configuration
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=7860,  # Default Hugging Face Spaces port
+        share=False,
+        debug=False
+    )
